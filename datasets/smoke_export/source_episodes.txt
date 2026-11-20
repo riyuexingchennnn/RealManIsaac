@@ -1,0 +1,1 @@
+C:\Users\zhaoz\Desktop\具身智能作业\RealManIsaac\outputs\cartesian_20hz\episode_000000.npz

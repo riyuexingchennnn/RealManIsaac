@@ -1,0 +1,29 @@
+{
+  "dataset": {
+    "repo_id": "course/dual_rm65_sort",
+    "root": "datasets/dual_rm65_sort",
+    "video_backend": "pyav"
+  },
+  "policy": {
+    "type": "diffusion",
+    "device": "cuda",
+    "push_to_hub": false,
+    "n_obs_steps": 2,
+    "horizon": 16,
+    "n_action_steps": 8,
+    "drop_n_last_frames": 7,
+    "down_dims": [128, 256, 512],
+    "resize_shape": [128, 128],
+    "pretrained_backbone_weights": null,
+    "noise_scheduler_type": "DDIM",
+    "num_inference_steps": 20
+  },
+  "batch_size": 16,
+  "steps": 10000,
+  "num_workers": 2,
+  "seed": 0,
+  "save_freq": 5000,
+  "env_eval_freq": 0,
+  "wandb": {"enable": false},
+  "output_dir": "outputs/train/dual_rm65_dp"
+}

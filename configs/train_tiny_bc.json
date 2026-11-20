@@ -1,0 +1,22 @@
+{
+  "dataset": {
+    "repo_id": "course/dual_rm65_sort",
+    "root": "datasets/dual_rm65_sort",
+    "video_backend": "pyav"
+  },
+  "policy": {
+    "type": "tiny_bc",
+    "device": "cuda",
+    "push_to_hub": false,
+    "hidden_dim": 256,
+    "optimizer_lr": 0.0001
+  },
+  "batch_size": 32,
+  "steps": 10000,
+  "num_workers": 2,
+  "seed": 0,
+  "save_freq": 5000,
+  "env_eval_freq": 0,
+  "wandb": {"enable": false},
+  "output_dir": "outputs/train/dual_rm65_tiny_bc"
+}

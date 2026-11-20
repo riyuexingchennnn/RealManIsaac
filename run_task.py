@@ -1,0 +1,185 @@
+"""Run with the Isaac Sim Python launcher, not a plain LeRobot environment."""
+import argparse
+from dataclasses import asdict
+import importlib
+import json
+from pathlib import Path
+import sys
+import time
+import traceback
+
+
+def view_scene(app, env, seed):
+    """Keep the GUI responsive with the initialized scene frozen for inspection."""
+    from pxr import Gf, UsdGeom
+    from omni.kit.viewport.utility import get_active_viewport
+    from isaacsim.core.rendering_manager import RenderingManager
+    import omni.timeline
+    from inspection_state import InspectionPose
+
+    env.reset(seed)
+    inspection_pose = InspectionPose(env.stage)
+    timeline = omni.timeline.get_timeline_interface()
+    camera = UsdGeom.Camera.Define(env.stage, "/World/InspectionCamera")
+    camera.CreateFocalLengthAttr(24)
+    camera.CreateClippingRangeAttr(Gf.Vec2f(0.01, 100))
+    view = Gf.Matrix4d().SetLookAt(Gf.Vec3d(1.15, -1.25, 1.7),
+                                Gf.Vec3d(0, 0.06, 0.85), Gf.Vec3d(0, 0, 1))
+    UsdGeom.Xformable(camera).AddTransformOp().Set(view.GetInverse())
+    viewport = get_active_viewport()
+    if viewport is not None:
+        viewport.camera_path = str(camera.GetPath())
+    print("VIEW: scene ready; inspect freely. Close the window or press Ctrl+C to exit.", flush=True)
+    was_stopped = timeline.is_stopped()
+    while app.is_running():
+        # This updates the UI and renderer without progressing task physics.
+        RenderingManager.render()
+        if not app.is_running():
+            break
+        stopped = timeline.is_stopped()
+        if stopped and not was_stopped:
+            # Stop resets USD to the imported URDF pose and invalidates physics
+            # tensor handles. Restore only authored transforms while stopped.
+            inspection_pose.restore()
+            print("VIEW: stopped; inspection pose preserved.", flush=True)
+        elif was_stopped and not stopped:
+            # Viewing stays render-only even when the GUI timeline says Play;
+            # no invalidated physics tensor handles are used after Stop.
+            inspection_pose.restore()
+            print("VIEW: play selected; continuing static scene inspection.", flush=True)
+        was_stopped = stopped
+        time.sleep(0.01)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--headless", action="store_true")
+    parser.add_argument("--no-rgb", action="store_true")
+    parser.add_argument("--episodes", type=int, default=1)
+    parser.add_argument("--max-steps", type=int, default=None, help="Short smoke-test limit; never use for benchmark scores")
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--output", type=Path, default=Path("outputs/rollout"))
+    parser.add_argument("--mode", choices=("view", "expert", "hold", "policy"), default="expert",
+                        help="view: keep the GUI open for scene inspection without running a task")
+    parser.add_argument("--policy-plugin", help="module:factory, called factory(env); object exposes action(observation)")
+    parser.add_argument("--policy-path", type=Path, help="Local LeRobot checkpoint for direct in-process policy inference")
+    parser.add_argument("--policy-device", default="cuda", help="Device for --policy-path, e.g. cuda or cpu")
+    parser.add_argument("--record", action="store_true", help="Save only successful RGB episodes as compressed NPZ")
+    args = parser.parse_args()
+    if args.mode == "view" and (args.headless or args.record):
+        parser.error("view mode requires a visible window and does not record episodes")
+    if args.mode == "policy" and bool(args.policy_path) == bool(args.policy_plugin):
+        parser.error("policy mode requires exactly one of --policy-path or --policy-plugin")
+    if args.mode != "policy" and (args.policy_path or args.policy_plugin):
+        parser.error("--policy-path and --policy-plugin require --mode policy")
+    if args.episodes < 1 or (args.record and args.no_rgb) or (args.mode == "policy" and args.no_rgb):
+        parser.error("Positive episodes and RGB enabled are required for recording")
+    if args.mode != "view":
+        if args.output.exists():
+            parser.error("Choose a new output directory; results are never silently overwritten")
+        args.output.mkdir(parents=True)
+    from isaacsim import SimulationApp
+    app = SimulationApp({"headless": args.headless, "disable_viewport_updates": args.no_rgb and args.headless,
+                         "width": 1280 if args.mode == "view" else 640,
+                         "height": 720 if args.mode == "view" else 480, "limit_cpu_threads": 4})
+    env = None
+    try:
+        import numpy as np
+        from isaac_env import DualRM65Env
+        from expert import SortingExpert
+        print("TASK: creating environment", flush=True)
+        env = DualRM65Env(app, rgb=not args.no_rgb and args.mode != "view")
+        print("TASK: environment created", flush=True)
+        if args.mode == "view":
+            view_scene(app, env, args.seed)
+            return 0
+        direct_policy = None
+        if args.policy_path:
+            from policy_runtime import LeRobotPolicyRunner
+            direct_policy = LeRobotPolicyRunner(args.policy_path, args.policy_device)
+        results = []
+        for episode in range(args.episodes):
+            seed = args.seed + episode
+            observation = env.reset(seed)
+            if not args.no_rgb:
+                from PIL import Image
+                Image.fromarray(observation["observation.images.overhead"]).save(args.output/f"initial_{episode:06d}.png")
+            controller = SortingExpert(env) if args.mode == "expert" else None
+            if args.mode == "policy":
+                if direct_policy is not None:
+                    controller = direct_policy
+                    controller.reset()
+                else:
+                    module, factory = args.policy_plugin.split(":", 1)
+                    controller = getattr(importlib.import_module(module), factory)(env)
+            frames, states, actions = [], [], []
+            start = time.monotonic()
+            failure = None
+            info = None
+            max_steps = round(env.evaluator.timeout_s/env.dt)
+            if args.max_steps is not None:
+                max_steps = min(max_steps, args.max_steps)
+            if max_steps < 1:
+                raise ValueError("max-steps must be positive")
+            for step in range(max_steps):
+                try:
+                    if args.mode == "expert":
+                        action = controller.action()
+                    elif args.mode == "hold":
+                        action = env.last_action
+                    else:
+                        action = controller.action(observation)
+                    before = observation
+                    observation, reward, terminated, truncated, info = env.step(action)
+                    if args.record:
+                        frames.append(before["observation.images.overhead"])
+                        states.append(before["observation.state"])
+                        actions.append(env.last_action.copy())  # Applied, rate-limited command.
+                    if terminated or truncated:
+                        break
+                except Exception as exc:
+                    failure = str(exc)
+                    print(traceback.format_exc(), file=sys.stderr, flush=True)
+                    break
+            success = bool(info is not None and info.success and failure is None)
+            result = {"episode": episode, "seed": seed, "success": success,
+                      "wall_seconds": time.monotonic()-start, "steps": step+1,
+                      "error": failure, "task_result": asdict(info) if info else None,
+                      "smoke_step_limit": args.max_steps}
+            try:
+                result["final_objects"] = {s: asdict(value) for s, value in env.snapshot().items()}
+            except Exception as exc:
+                result["diagnostics_error"] = str(exc)
+            if args.mode == "expert":
+                result["expert_phase"] = {"arm": controller.side_index, "phase": controller.phase}
+            result["final_joint_positions"] = {s: env._q(s).tolist() for s in env.sides}
+            if not args.no_rgb:
+                Image.fromarray(observation["observation.images.overhead"]).save(args.output/f"final_{episode:06d}.png")
+            results.append(result)
+            if args.record and success:
+                np.savez_compressed(args.output/f"episode_{episode:06d}.npz",
+                                    image=np.stack(frames), state=np.stack(states).astype("float32"),
+                                    action=np.stack(actions).astype("float32"), seed=seed, fps=20,
+                                    physics_steps_per_control=env.substeps, physics_dt=env.dt/env.substeps)
+            (args.output/"results.json").write_text(json.dumps({"episodes": results,
+                "success_rate": sum(r["success"] for r in results)/len(results),
+                "mode": args.mode, "gripper": "simulation-only teaching gripper",
+                "intra_arm_self_collision": False}, indent=2), encoding="utf-8")
+            print(json.dumps(result), flush=True)
+        return 0
+    except KeyboardInterrupt:
+        return 0
+    except Exception:
+        detail = traceback.format_exc()
+        print(detail, file=sys.stderr, flush=True)
+        if args.mode != "view":
+            (args.output/"fatal_error.txt").write_text(detail, encoding="utf-8")
+        return 1
+    finally:
+        if env is not None:
+            env.close()
+        app.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

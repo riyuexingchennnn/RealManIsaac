@@ -1,0 +1,8 @@
+{
+  "repository": "https://github.com/huggingface/lerobot",
+  "tag": "v0.6.0",
+  "commit": "30da8e687a6dfc617fcd94afc367ac7071c376ce",
+  "license_file": "lerobot/LICENSE",
+  "source_directory": "lerobot/src",
+  "integration": "Project entry points prepend this source; no LeRobot package installation required."
+}

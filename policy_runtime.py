@@ -1,0 +1,53 @@
+"""Shared project-local policy loading for direct Isaac inference and HTTP serving."""
+from pathlib import Path
+import numpy as np
+from project_runtime import activate_local_lerobot, register_project_policies
+
+activate_local_lerobot()
+register_project_policies()
+
+
+class LeRobotPolicyRunner:
+    def __init__(self, checkpoint, device="cuda"):
+        import torch
+        from lerobot.configs import PreTrainedConfig
+        from lerobot.policies.factory import get_policy_class, make_pre_post_processors
+
+        checkpoint = Path(checkpoint).resolve()
+        if not (checkpoint/"config.json").is_file():
+            raise FileNotFoundError(f"Expected a local pretrained_model directory: {checkpoint}")
+        config = PreTrainedConfig.from_pretrained(checkpoint, local_files_only=True)
+        if device.startswith("cuda") and not torch.cuda.is_available():
+            raise RuntimeError("CUDA is unavailable; pass --policy-device cpu")
+        config.device = device
+        self.policy = get_policy_class(config.type).from_pretrained(
+            checkpoint, config=config, local_files_only=True).to(device).eval()
+        self.pre, self.post = make_pre_post_processors(
+            policy_cfg=config, pretrained_path=str(checkpoint),
+            preprocessor_overrides={"device_processor": {"device": device}})
+        self.reset()
+
+    def reset(self):
+        self.policy.reset()
+        for processor in (self.pre, self.post):
+            if hasattr(processor, "reset"):
+                processor.reset()
+
+    def action(self, observation):
+        import torch
+
+        state = np.asarray(observation["observation.state"], dtype=np.float32)
+        image = np.asarray(observation["observation.images.overhead"])
+        if state.shape != (14,) or not np.isfinite(state).all():
+            raise ValueError("Expected finite 14D observation.state")
+        if image.shape != (128, 128, 3) or image.dtype != np.uint8:
+            raise ValueError("Expected uint8 RGB overhead image (128,128,3)")
+        batch = {"observation.state": torch.from_numpy(state.copy()).unsqueeze(0),
+                 "observation.images.overhead": torch.from_numpy(image.copy()).permute(2, 0, 1).unsqueeze(0).float()/255,
+                 "task": ["Place the red block in the left tray cell and the blue block in the right tray cell."]}
+        with torch.inference_mode():
+            action = self.post(self.policy.select_action(self.pre(batch)))
+        values = action.detach().cpu().numpy().reshape(-1)
+        if values.shape != (14,) or not np.isfinite(values).all():
+            raise ValueError("Policy must return a finite 14D action")
+        return values.astype(np.float32)
