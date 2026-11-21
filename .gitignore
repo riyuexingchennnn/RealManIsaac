@@ -1,4 +1,8 @@
 __pycache__/
+.venv_train/
 outputs/
 assets/generated/
 assets/vendor/
+doc/
+results/
+datasets/

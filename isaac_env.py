@@ -1,5 +1,7 @@
 """Isaac Sim 6.x runtime. Import ONLY after creating SimulationApp."""
 from pathlib import Path
+import hashlib
+import json
 import math
 import numpy as np
 from scipy.spatial.transform import Rotation
@@ -12,6 +14,7 @@ from isaacsim.core.rendering_manager import RenderingManager
 from isaacsim.core.simulation_manager import SimulationManager
 from kinematics import URDFKinematics, downward_pose
 from prepare_robot import ROOT
+from advanced_tasks import get_task_spec
 from task_core import Goal, ObjectSnapshot, SortEvaluator, sample_positions
 
 
@@ -52,25 +55,48 @@ class DualRM65Env:
     goal_positions = {"left": np.array([-0.10, 0.20, 0.825]),
                       "right": np.array([0.10, 0.20, 0.825])}
 
-    def __init__(self, app, *, rgb=True):
+    def __init__(self, app, *, rgb=True, task="sort"):
         self.app, self.rgb_enabled = app, rgb
+        self.task_name = task
+        self.task_spec = get_task_spec(task)
+        self.task_description = self.task_spec.instruction
+        self.base_positions = {side: position.copy() for side, position in type(self).base_positions.items()}
+        if self.task_spec.goal_layout in ("two_depth_cells", "handoff_depth_cells"):
+            left_goal_x = 0.05 if self.task_spec.goal_layout == "handoff_depth_cells" else -0.05
+            self.goal_positions = {"left": np.array([-0.05, 0.09, 0.825]),
+                                   "right": np.array([0.05, 0.19, 0.825])}
+            self.goal_positions["left"][0] = left_goal_x
+            self.goal_half_extents = (0.04, 0.03, 0.025)
+        else:
+            self.goal_positions = {side: position.copy() for side, position in type(self).goal_positions.items()}
+            self.goal_half_extents = (0.055, 0.06, 0.025)
         urdf = ROOT / "assets/generated/rm65_teaching_gripper.urdf"
         if not urdf.exists():
             raise FileNotFoundError("Run prepare_robot.py first")
         self.kin = URDFKinematics(urdf)
-        manifest = ROOT / "assets/generated/usd_manifest.txt"
-        if manifest.exists() and Path(manifest.read_text(encoding="utf-8").strip()).is_file():
-            usd = manifest.read_text(encoding="utf-8").strip()
-        else:
+        source_hash = hashlib.sha256(urdf.read_bytes()).hexdigest()
+        cache_dir = ROOT / "assets/generated/usd" / source_hash[:12]
+        manifest = ROOT / "assets/generated/usd_manifest.json"
+        usd = None
+        if manifest.is_file():
+            cached = json.loads(manifest.read_text(encoding="utf-8"))
+            cached_usd = ROOT / cached.get("usd", "")
+            if cached.get("urdf_sha256") == source_hash and cached_usd.is_file():
+                usd = str(cached_usd)
+        if usd is None:
             config = URDFImporterConfig(
-                urdf_path=str(urdf), usd_path=str(ROOT / "assets/generated/usd"),
+                urdf_path=str(urdf), usd_path=str(cache_dir),
                 fix_base=True, merge_fixed_joints=True, allow_self_collision=False,
+                ros_package_paths=[{"name": "rm_description",
+                                    "path": str(ROOT / "assets/vendor/ros2_rm_robot/rm_description")}],
                 joint_drive_type="force", joint_target_type="position",
                 override_joint_stiffness=600.0, override_joint_damping=35.0)
             usd = URDFImporter(config).import_urdf()
             if not usd or not Path(usd).is_file():
                 raise RuntimeError(f"URDF importer did not return a USD file: {usd!r}")
-            manifest.write_text(str(usd), encoding="utf-8")
+            manifest.write_text(json.dumps({"urdf_sha256": source_hash,
+                                            "usd": Path(usd).resolve().relative_to(ROOT).as_posix()},
+                                           indent=2) + "\n", encoding="utf-8")
         self.stage = omni.usd.get_context().get_stage()
         print(f"TASK: robot USD ready: {usd}", flush=True)
         UsdGeom.SetStageMetersPerUnit(self.stage, 1.0)
@@ -87,6 +113,9 @@ class DualRM65Env:
             path = f"/World/{side}_rm65"
             prim = UsdGeom.Xform.Define(self.stage, path).GetPrim()
             prim.GetReferences().AddReference(str(usd))
+            physics_variants = prim.GetVariantSets().GetVariantSet("Physics")
+            if "physics" in physics_variants.GetVariantNames():
+                physics_variants.SetVariantSelection("physics")
             UsdGeom.Xformable(prim).AddTranslateOp().Set(Gf.Vec3d(*self.base_positions[side]))
             roots = []
             for item in Usd.PrimRange(prim):
@@ -106,13 +135,27 @@ class DualRM65Env:
                 raise RuntimeError(f"Expected one articulation root for {side}, found {roots}")
             self.arm_paths[side] = roots[0]
         # Shared tray, with separate cells. Tray top is z=0.81 m.
-        make_box(self.stage, "/World/TrayFloor", (0, 0.20, 0.805), (0.36, 0.18, 0.01), (0.25, 0.35, 0.45))
-        for label, pos, size in (
+        depth_layout = self.task_spec.goal_layout in ("two_depth_cells", "handoff_depth_cells")
+        tray_center_y = 0.15 if depth_layout else 0.20
+        make_box(self.stage, "/World/TrayFloor", (0, tray_center_y, 0.805),
+                 (0.36, 0.18, 0.01), (0.25, 0.35, 0.45))
+        if depth_layout:
+            tray_walls = (
+                ("front", (0, 0.245, 0.83), (0.38, 0.01, 0.06)),
+                ("back", (0, 0.055, 0.83), (0.38, 0.01, 0.06)),
+                ("left", (-0.185, tray_center_y, 0.83), (0.01, 0.18, 0.06)),
+                ("right", (0.185, tray_center_y, 0.83), (0.01, 0.18, 0.06)),
+                ("divider", (0, 0.125, 0.83), (0.38, 0.01, 0.06)),
+            )
+        else:
+            tray_walls = (
                 ("front", (0, 0.295, 0.83), (0.38, 0.01, 0.06)),
                 ("back", (0, 0.105, 0.83), (0.38, 0.01, 0.06)),
-                ("left", (-0.185, 0.20, 0.83), (0.01, 0.18, 0.06)),
-                ("right", (0.185, 0.20, 0.83), (0.01, 0.18, 0.06)),
-                ("divider", (0, 0.20, 0.83), (0.01, 0.18, 0.06))):
+                ("left", (-0.185, tray_center_y, 0.83), (0.01, 0.18, 0.06)),
+                ("right", (0.185, tray_center_y, 0.83), (0.01, 0.18, 0.06)),
+                ("divider", (0, tray_center_y, 0.83), (0.01, 0.18, 0.06)),
+            )
+        for label, pos, size in tray_walls:
             make_box(self.stage, f"/World/Tray_{label}", pos, size, (0.3, 0.4, 0.5))
         for side, color in (("left", (0.8, 0.1, 0.1)), ("right", (0.1, 0.2, 0.8))):
             make_box(self.stage, f"/World/{side}_cube", (0, 0, 1.1), (0.03,)*3, color, 0.025)
@@ -161,8 +204,9 @@ class DualRM65Env:
             arm.set_dof_gains(stiffnesses=[2000.0], dampings=[80.0], dof_indices=self.indices[side][:6])
             arm.set_dof_gains(stiffnesses=[1200.0], dampings=[30.0], dof_indices=self.indices[side][6:])
             arm.set_dof_max_efforts([20.0], dof_indices=self.indices[side][6:])
-        self.evaluator = SortEvaluator({s: Goal(tuple(p), (0.055, 0.06, 0.025))
-                                       for s, p in self.goal_positions.items()}, table_top_z=0.8)
+        self.evaluator = SortEvaluator({s: Goal(tuple(p), self.goal_half_extents)
+                                       for s, p in self.goal_positions.items()},
+                                       table_top_z=0.8, timeout_s=self.task_spec.timeout_s)
         self.home = {}
         for s in self.sides:
             self.home[s] = self.solve(s, (-0.2 if s == "left" else 0.2, 0.02, 1.02))
@@ -194,10 +238,13 @@ class DualRM65Env:
                 raise RuntimeError("Unexpected automatic physics steps; dataset FPS would be incorrect")
             self._step_check_done = True
 
-    def reset(self, seed=0):
+    def reset(self, seed=0, *, distribution="nominal"):
         self.seed = seed
         regions = {"left": ((-0.19, 0.015, 0.818), (-0.14, 0.04, 0.818)),
                    "right": ((0.14, 0.015, 0.818), (0.19, 0.04, 0.818))}
+        if distribution == "outer":
+            regions = {"left": ((-0.20, 0.015, 0.818), (-0.192, 0.04, 0.818)),
+                       "right": ((0.192, 0.015, 0.818), (0.20, 0.04, 0.818))}
         positions = sample_positions(seed, regions)
         self.last_action = np.concatenate([np.r_[self.home[s], 1.0] for s in self.sides])
         for s in self.sides:
@@ -216,12 +263,17 @@ class DualRM65Env:
             if error > 0.01:
                 raise RuntimeError(f"URDF/USD TCP mismatch: {s}, {error:.4f} m")
         self.evaluator.reset()
+        self.handoff_received = False
+        self.sync_grasp_times = {}
+        self.sync_release_times = {}
         self.done = False
         return self.observe()
 
     def observe(self):
-        state = np.concatenate([np.r_[self._q(s)[:6], np.mean(self._q(s)[6:])/0.03] for s in self.sides])
-        observation = {"observation.state": state.astype(np.float32)}
+        state = np.concatenate([np.r_[self._q(s)[:6], np.clip(np.mean(self._q(s)[6:])/0.03, 0, 1)]
+                                for s in self.sides])
+        observation = {"observation.state": state.astype(np.float32),
+                       "task": self.task_description}
         if self.rgb_enabled:
             image = np.asarray(self.rgb.get_data())
             if image.shape[:2] != (128, 128):
@@ -260,7 +312,32 @@ class DualRM65Env:
                                                   dof_indices=self.indices[s])
         self.last_action = applied
         self._advance()
-        result = self.evaluator.update(self.snapshot(), self.dt)
+        objects = self.snapshot()
+        success_allowed = True
+        if self.task_name == "sync_sort":
+            current_time = self.evaluator.elapsed_s + self.dt
+            for index, side in enumerate(self.sides):
+                opening = applied[index * 7 + 6]
+                if opening <= 0.2:
+                    self.sync_grasp_times.setdefault(side, current_time)
+                    self.sync_release_times.pop(side, None)
+                elif opening >= 0.8 and self.evaluator.lifted[side]:
+                    self.sync_release_times.setdefault(side, current_time)
+            success_allowed = all(
+                len(times) == 2 and max(times.values()) - min(times.values()) <= 0.5
+                for times in (self.sync_grasp_times, self.sync_release_times)
+            )
+        if self.task_name == "handoff_sort" and not self.handoff_received:
+            right_closed = np.min(self._q("right")[6:]) < 0.025
+            left_open = np.min(self._q("left")[6:]) > 0.025
+            right_tcp_distance = np.linalg.norm(self.tcp("right") - np.asarray(objects["left"].position))
+            if (self.evaluator.lifted["left"] and right_closed and left_open
+                    and right_tcp_distance < 0.05):
+                self.handoff_received = True
+        if self.task_name == "handoff_sort":
+            success_allowed = self.handoff_received
+        result = self.evaluator.update(objects, self.dt,
+                                       success_allowed=success_allowed)
         self.done = result.terminated or result.truncated
         return self.observe(), float(result.success), result.terminated, result.truncated, result
 

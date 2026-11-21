@@ -27,6 +27,12 @@ class LeRobotPolicyRunner:
             preprocessor_overrides={"device_processor": {"device": device}})
         self.reset()
 
+    def set_episode_seed(self, seed):
+        import torch
+        torch.manual_seed(seed)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(seed)
+
     def reset(self):
         self.policy.reset()
         for processor in (self.pre, self.post):
@@ -44,7 +50,7 @@ class LeRobotPolicyRunner:
             raise ValueError("Expected uint8 RGB overhead image (128,128,3)")
         batch = {"observation.state": torch.from_numpy(state.copy()).unsqueeze(0),
                  "observation.images.overhead": torch.from_numpy(image.copy()).permute(2, 0, 1).unsqueeze(0).float()/255,
-                 "task": ["Place the red block in the left tray cell and the blue block in the right tray cell."]}
+                 "task": [observation.get("task", "Place the red block in the left tray cell and the blue block in the right tray cell.")]}
         with torch.inference_mode():
             action = self.post(self.policy.select_action(self.pre(batch)))
         values = action.detach().cpu().numpy().reshape(-1)

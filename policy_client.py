@@ -9,7 +9,13 @@ import numpy as np
 class RemotePolicy:
     def __init__(self, env):
         self.url = os.environ.get("REALMAN_POLICY_URL", "http://127.0.0.1:8765").rstrip("/")
-        self.request("/reset", {})
+        self.seed = None
+
+    def set_episode_seed(self, seed):
+        self.seed = seed
+
+    def reset(self):
+        self.request("/reset", {"seed": self.seed})
 
     def request(self, endpoint, body):
         request = urllib.request.Request(self.url+endpoint, data=json.dumps(body).encode(),
@@ -20,7 +26,8 @@ class RemotePolicy:
     def action(self, observation):
         image = observation["observation.images.overhead"]
         result = self.request("/act", {"state": observation["observation.state"].tolist(),
-            "image": base64.b64encode(image.tobytes()).decode("ascii")})
+            "image": base64.b64encode(image.tobytes()).decode("ascii"),
+            "task": observation.get("task", "")})
         return np.asarray(result["action"], dtype=np.float32)
 
 

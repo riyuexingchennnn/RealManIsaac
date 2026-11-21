@@ -23,13 +23,17 @@ def main():
                     raise ValueError("Invalid request size")
                 payload = json.loads(self.rfile.read(length))
                 if self.path == "/reset":
+                    if payload.get("seed") is not None:
+                        runner.set_episode_seed(int(payload["seed"]))
                     runner.reset()
                     result = {"ok": True}
                 elif self.path == "/act":
                     image = np.frombuffer(base64.b64decode(payload["image"], validate=True), np.uint8)
                     image = image.reshape(128, 128, 3).copy()
                     state = np.asarray(payload["state"], dtype=np.float32)
-                    values = runner.action({"observation.state": state, "observation.images.overhead": image})
+                    values = runner.action({"observation.state": state,
+                                            "observation.images.overhead": image,
+                                            "task": payload.get("task", "")})
                     result = {"action": values.tolist()}
                 else:
                     raise ValueError("Unknown endpoint")

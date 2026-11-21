@@ -38,7 +38,6 @@ def prepare():
         path = VENDOR / "rm_description" / uri.removeprefix("package://rm_description/")
         if not path.is_file():
             raise FileNotFoundError(path)
-        mesh.set("filename", path.resolve().as_posix())
     robot.append(box_link("teaching_palm", (0.08, 0.035, 0.025), 0.15))
     mount = ET.SubElement(robot, "joint", name="teaching_mount", type="fixed")
     ET.SubElement(mount, "parent", link="Link6")
@@ -61,9 +60,16 @@ def prepare():
     output.parent.mkdir(parents=True, exist_ok=True)
     ET.indent(tree)
     tree.write(output, encoding="utf-8", xml_declaration=True)
-    revision = subprocess.check_output(["git", "-C", str(VENDOR), "rev-parse", "HEAD"], text=True).strip()
+    source_record = json.loads((ROOT / "assets/ros2_rm_robot.source.json").read_text(encoding="utf-8"))
+    revision = source_record["revision"]
+    try:
+        revision = subprocess.check_output(["git", "-C", str(VENDOR), "rev-parse", "HEAD"],
+                                           text=True, stderr=subprocess.DEVNULL).strip()
+    except (OSError, subprocess.CalledProcessError):
+        pass
     (output.parent / "provenance.json").write_text(json.dumps({
-        "repository": "https://github.com/RealManRobot/ros2_rm_robot", "revision": revision,
+        "repository": source_record["repository"], "revision": revision,
+        "license": source_record["license"],
         "source": "rm_description/urdf/rm_65.urdf", "output": output.name,
         "gripper": "Procedural teaching model; NOT a calibrated RealMan gripper",
         "tcp_offset_from_Link6_m": [0, 0, 0.08],

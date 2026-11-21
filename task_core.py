@@ -80,7 +80,7 @@ class SortEvaluator:
         self.lifted = {name: False for name in self.goals}
         self.final_result = None
 
-    def update(self, objects: Mapping[str, ObjectSnapshot], dt: float) -> TaskResult:
+    def update(self, objects: Mapping[str, ObjectSnapshot], dt: float, *, success_allowed=True) -> TaskResult:
         if self.final_result is not None:
             return self.final_result
         if not math.isfinite(dt) or dt <= 0:
@@ -93,7 +93,7 @@ class SortEvaluator:
             self.lifted[name] |= bottom >= self.table_top_z + self.lift_clearance
         dropped = any(o.position[2] + o.half_extents[2] < self.table_top_z - 0.05
                       for o in objects.values())
-        stable = all(
+        stable = success_allowed and all(
             self.lifted[name]
             and self.goals[name].contains(o.position, o.half_extents)
             and math.sqrt(sum(v * v for v in o.linear_velocity)) <= self.linear_speed_limit

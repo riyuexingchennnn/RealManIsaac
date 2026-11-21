@@ -34,6 +34,16 @@ class TaskTests(unittest.TestCase):
         self.assertFalse(self.evaluator.update(self.placed, 0.1).success)
         self.assertTrue(self.evaluator.update(self.placed, 0.1).success)
 
+    def test_success_guard_is_required_through_the_stability_window(self):
+        self.lift()
+        for _ in range(5):
+            result = self.evaluator.update(self.placed, 0.1, success_allowed=False)
+            self.assertFalse(result.success)
+        self.assertEqual(self.evaluator.stable_elapsed_s, 0.0)
+        self.assertFalse(self.evaluator.update(self.placed, 0.1, success_allowed=True).success)
+        self.assertFalse(self.evaluator.update(self.placed, 0.1, success_allowed=True).success)
+        self.assertTrue(self.evaluator.update(self.placed, 0.1, success_allowed=True).success)
+
     def test_partial_overlap_does_not_count(self):
         self.lift()
         outside = dict(self.placed)

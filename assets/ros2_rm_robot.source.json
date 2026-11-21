@@ -1,0 +1,8 @@
+{
+  "repository": "https://github.com/RealManRobot/ros2_rm_robot",
+  "revision": "711abedd48c6614f26fb4f7661db92f306ff05bd",
+  "source": "rm_description/urdf/rm_65.urdf",
+  "license": "Apache-2.0",
+  "license_file": "assets/vendor/ros2_rm_robot/LICENSE",
+  "mesh_package": "assets/vendor/ros2_rm_robot/rm_description"
+}
