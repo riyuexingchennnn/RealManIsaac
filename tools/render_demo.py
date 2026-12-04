@@ -1,4 +1,4 @@
-"""Replay recorded control targets in Isaac Sim and render a native 1080p MP4."""
+"""Render a recorded rollout or expert replay in Isaac Sim at 1080p."""
 import argparse
 import json
 from pathlib import Path
@@ -14,9 +14,6 @@ from PIL import Image, ImageDraw, ImageFont
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-
-from advanced_tasks import TASKS
-
 
 WIDTH, HEIGHT = 1920, 1080
 FOOTER_HEIGHT = 92
@@ -39,7 +36,7 @@ def make_footer(task_label, controller_label, fps):
 def capture_control_states(env, *, actions=None, controller=None, seed):
     """Run the task at its normal physics rate before attaching the HD camera."""
     env.reset(seed)
-    states = [capture_state(env)]
+    states = [env.replay_pose()]
     info = None
     max_steps = round(env.evaluator.timeout_s / env.dt)
     for index in range(max_steps):
@@ -50,7 +47,7 @@ def capture_control_states(env, *, actions=None, controller=None, seed):
                 break
             action = actions[index]
         _, _, terminated, truncated, info = env.step(action)
-        states.append(capture_state(env))
+        states.append(env.replay_pose())
         if terminated or truncated:
             if actions is not None and index + 1 != len(actions):
                 raise RuntimeError(
@@ -62,16 +59,6 @@ def capture_control_states(env, *, actions=None, controller=None, seed):
     if info is None:
         raise RuntimeError("Control rollout produced no task result")
     return states, info, completed_steps
-
-
-def capture_state(env):
-    joints = {side: env._q(side).copy() for side in env.sides}
-    cubes = {}
-    for side, cube in env.cubes.items():
-        positions, orientations = cube.get_world_poses()
-        cubes[side] = (np.asarray(positions)[0].copy(),
-                       np.asarray(orientations)[0].copy())
-    return {"joints": joints, "cubes": cubes}
 
 
 def render_states(env, annotator, states, footer, output, fps):
@@ -88,17 +75,15 @@ def render_states(env, annotator, states, footer, output, fps):
     frame = np.zeros((HEIGHT, WIDTH, 3), dtype=np.uint8)
     frame[-FOOTER_HEIGHT:] = footer
     with subprocess.Popen(command, stdin=subprocess.PIPE) as encoder:
-        for index, state in enumerate(states):
-            for side in env.sides:
-                q = state["joints"][side]
+        for index, (joints, cubes) in enumerate(states):
+            for side, q, cube in zip(env.sides, joints, cubes, strict=True):
                 arm = env.arms[side]
                 indices = env.indices[side]
                 arm.set_dof_positions(q, dof_indices=indices)
                 arm.set_dof_velocities(np.zeros_like(q), dof_indices=indices)
                 arm.set_dof_position_targets(q, dof_indices=indices)
-                position, orientation = state["cubes"][side]
                 env.cubes[side].set_world_poses(
-                    positions=[position], orientations=[orientation])
+                    positions=[cube[:3]], orientations=[cube[3:]])
                 env.cubes[side].set_velocities(
                     linear_velocities=[[0.0, 0.0, 0.0]],
                     angular_velocities=[[0.0, 0.0, 0.0]])
@@ -122,7 +107,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("trajectory", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--task", required=True, choices=TASKS)
+    parser.add_argument("--task", required=True, choices=("sort",))
     parser.add_argument("--task-label", required=True)
     parser.add_argument("--controller-label", required=True)
     parser.add_argument("--expect", required=True, choices=("success", "timeout"))
@@ -131,8 +116,17 @@ def main():
     args = parser.parse_args()
     if args.output.suffix != ".mp4" or args.output.exists():
         parser.error("Choose a new MP4 output path")
+    recorded_states = None
     with np.load(args.trajectory, allow_pickle=False) as data:
         actions, seed, fps = data["action"], int(data["seed"]), int(data["fps"])
+        if not args.expert and "replay_joints" in data:
+            joints, cubes = data["replay_joints"], data["replay_cubes"]
+            if (joints.shape != (len(actions) + 1, 2, 8) or cubes.shape != (len(actions) + 1, 2, 7)
+                    or not np.isfinite(joints).all() or not np.isfinite(cubes).all()
+                    or str(data["task"]) != args.task or str(data["error"])
+                    or str(data["reason"]) != args.expect or bool(data["success"]) != (args.expect == "success")):
+                parser.error("Recorded poses do not match the expected task outcome")
+            recorded_states = list(zip(joints, cubes, strict=True))
     if (actions.ndim != 2 or actions.shape[1] != 14 or not len(actions)
             or not np.isfinite(actions).all() or fps != 20):
         parser.error("Expected a full 20 Hz trajectory of finite 14D actions")
@@ -151,14 +145,19 @@ def main():
         from isaacsim.core.rendering_manager import RenderingManager
         from pxr import Gf, UsdGeom
         from isaac_env import DualRM65Env
-        from expert import make_expert
+        from expert import SortingExpert
 
         env = DualRM65Env(app, rgb=False, task=args.task)
-        controller = make_expert(env) if args.expert else None
-        states, info, completed_steps = capture_control_states(
-            env, actions=actions, controller=controller, seed=seed)
-        if info.reason != args.expect:
-            raise RuntimeError(f"Control rollout result {info!r} did not match {args.expect}")
+        if recorded_states is not None:
+            env.reset(seed)
+            states, reason, completed_steps = recorded_states, args.expect, len(actions)
+        else:
+            controller = SortingExpert(env) if args.expert else None
+            states, info, completed_steps = capture_control_states(
+                env, actions=actions, controller=controller, seed=seed)
+            if info.reason != args.expect:
+                raise RuntimeError(f"Control rollout result {info!r} did not match {args.expect}")
+            reason = info.reason
 
         camera = UsdGeom.Camera.Define(env.stage, "/World/DemoCamera")
         camera.CreateFocalLengthAttr(24)
@@ -180,9 +179,12 @@ def main():
             render_states(env, annotator, states, footer, temporary_video, fps)
             temporary_video.replace(args.output)
         print(json.dumps({"output": str(args.output), "seed": seed,
-                          "steps": completed_steps, "reason": info.reason,
+                          "steps": completed_steps, "reason": reason,
                           "objects": {side: obj.position for side, obj in env.snapshot().items()}}),
               flush=True)
+    except Exception:
+        traceback.print_exc()
+        raise
     finally:
         if annotator is not None:
             annotator.detach(render_product)

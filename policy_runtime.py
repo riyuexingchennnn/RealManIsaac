@@ -1,6 +1,7 @@
 """Shared project-local policy loading for direct Isaac inference and HTTP serving."""
 from pathlib import Path
 import numpy as np
+from camera_profiles import camera_profile_for_image
 from project_runtime import activate_local_lerobot, register_project_policies
 
 activate_local_lerobot()
@@ -17,6 +18,11 @@ class LeRobotPolicyRunner:
         if not (checkpoint/"config.json").is_file():
             raise FileNotFoundError(f"Expected a local pretrained_model directory: {checkpoint}")
         config = PreTrainedConfig.from_pretrained(checkpoint, local_files_only=True)
+        self.image_key, = config.image_features
+        channels, height, width = config.image_features[self.image_key].shape
+        self.image_shape = (height, width, channels)
+        if self.image_key == "observation.images.overhead":
+            camera_profile_for_image(self.image_shape)
         if device.startswith("cuda") and not torch.cuda.is_available():
             raise RuntimeError("CUDA is unavailable; pass --policy-device cpu")
         config.device = device
@@ -43,13 +49,13 @@ class LeRobotPolicyRunner:
         import torch
 
         state = np.asarray(observation["observation.state"], dtype=np.float32)
-        image = np.asarray(observation["observation.images.overhead"])
+        image = np.asarray(observation[self.image_key])
         if state.shape != (14,) or not np.isfinite(state).all():
             raise ValueError("Expected finite 14D observation.state")
-        if image.shape != (128, 128, 3) or image.dtype != np.uint8:
-            raise ValueError("Expected uint8 RGB overhead image (128,128,3)")
+        if image.shape != self.image_shape or image.dtype != np.uint8:
+            raise ValueError(f"Expected uint8 RGB overhead image {self.image_shape}")
         batch = {"observation.state": torch.from_numpy(state.copy()).unsqueeze(0),
-                 "observation.images.overhead": torch.from_numpy(image.copy()).permute(2, 0, 1).unsqueeze(0).float()/255,
+                 self.image_key: torch.from_numpy(image.copy()).permute(2, 0, 1).unsqueeze(0).float()/255,
                  "task": [observation.get("task", "Place the red block in the left tray cell and the blue block in the right tray cell.")]}
         with torch.inference_mode():
             action = self.post(self.policy.select_action(self.pre(batch)))

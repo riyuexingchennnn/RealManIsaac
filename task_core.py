@@ -8,6 +8,19 @@ Vec3 = tuple[float, float, float]
 
 
 @dataclass(frozen=True)
+class TaskSpec:
+    instruction: str
+    expert: str
+    goal_layout: str
+    timeout_s: float
+    transfer_height: float
+    initial_distribution: str
+    allowed_actions: str
+    success_criteria: str
+    failure_criteria: str
+
+
+@dataclass(frozen=True)
 class Goal:
     center: Vec3
     half_extents: Vec3
@@ -33,6 +46,7 @@ class ObjectSnapshot:
     angular_velocity: Vec3
     tcp_distance: float
     gripper_open: bool
+    gripper_pinched: bool = False
 
     def __post_init__(self):
         vectors = (self.position, self.half_extents, self.linear_velocity, self.angular_velocity)
@@ -79,6 +93,7 @@ class SortEvaluator:
         self.stable_elapsed_s = 0.0
         self.lifted = {name: False for name in self.goals}
         self.final_result = None
+        self.lift_times = {}
 
     def update(self, objects: Mapping[str, ObjectSnapshot], dt: float, *, success_allowed=True) -> TaskResult:
         if self.final_result is not None:
@@ -90,7 +105,10 @@ class SortEvaluator:
         self.elapsed_s += dt
         for name, obj in objects.items():
             bottom = obj.position[2] - obj.half_extents[2]
-            self.lifted[name] |= bottom >= self.table_top_z + self.lift_clearance
+            if (not self.lifted[name] and obj.gripper_pinched and obj.tcp_distance <= .05
+                    and bottom >= self.table_top_z + self.lift_clearance):
+                self.lifted[name] = True
+                self.lift_times[name] = self.elapsed_s
         dropped = any(o.position[2] + o.half_extents[2] < self.table_top_z - 0.05
                       for o in objects.values())
         stable = success_allowed and all(

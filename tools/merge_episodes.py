@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 import sys
 sys.path.insert(0, str(ROOT))
 from advanced_tasks import get_task_spec
+from camera_profiles import CAMERA_PROFILES
 
 
 def merge(output, batches):
@@ -19,6 +20,7 @@ def merge(output, batches):
     loaded = []
     task_name = None
     instruction = None
+    camera_profile = None
     seen_seeds = set()
     for batch in batches:
         batch = batch.resolve()
@@ -28,9 +30,13 @@ def merge(output, batches):
         result = json.loads(result_path.read_text(encoding="utf-8"))
         batch_task = result.get("task", "sort")
         batch_instruction = result.get("task_instruction") or get_task_spec(batch_task).instruction
+        batch_camera = result.get("camera_profile", "course")
         if task_name is not None and (batch_task != task_name or batch_instruction != instruction):
             raise ValueError("All input batches must describe the same task")
+        if batch_camera not in CAMERA_PROFILES or (camera_profile and batch_camera != camera_profile):
+            raise ValueError("All input batches must use the same supported camera profile")
         task_name, instruction = batch_task, batch_instruction
+        camera_profile = batch_camera
         for episode in result.get("episodes", []):
             seed = int(episode["seed"])
             if seed in seen_seeds:
@@ -49,11 +55,11 @@ def merge(output, batches):
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=f".{output.name}.", dir=output.parent) as temporary:
         staging = Path(temporary)
-        _write_merged_data(staging, output, loaded, task_name, instruction, seen_seeds)
+        _write_merged_data(staging, output, loaded, task_name, instruction, seen_seeds, camera_profile)
         staging.rename(output)
 
 
-def _write_merged_data(staging, output, loaded, task_name, instruction, seen_seeds):
+def _write_merged_data(staging, output, loaded, task_name, instruction, seen_seeds, camera_profile):
     attempts = []
     mapping_rows = []
     frame_count = 0
@@ -82,13 +88,14 @@ def _write_merged_data(staging, output, loaded, task_name, instruction, seen_see
                              "source_batch": source_batch, "source_episode": source_index})
 
     summary = {
-        "task": task_name, "task_instruction": instruction, "attempts": len(attempts),
+        "task": task_name, "task_instruction": instruction, "camera_profile": camera_profile, "attempts": len(attempts),
         "successes": successful, "valid_demonstrations": successful, "total_frames": frame_count,
         "seed_range": [min(seen_seeds), max(seen_seeds)],
         "success_rate": successful / len(attempts), "npz_bytes": data_bytes,
         "source_batches": sorted({row[2] for row in loaded}),
     }
     results = {"mode": "expert", "task": task_name, "task_instruction": instruction,
+               "camera_profile": camera_profile,
                "success_rate": summary["success_rate"], "episodes": attempts,
                "gripper": "simulation-only teaching gripper", "intra_arm_self_collision": False}
     (staging / "results.json").write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")

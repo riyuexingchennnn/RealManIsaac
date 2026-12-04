@@ -17,7 +17,7 @@ class TaskTests(unittest.TestCase):
                        for name, g in self.goals.items()}
 
     def lift(self):
-        lifted = {n: replace(o, position=(o.position[0], 0, 0.95), gripper_open=False)
+        lifted = {n: replace(o, position=(o.position[0], 0, 0.95), gripper_open=False, gripper_pinched=True, tcp_distance=.03)
                   for n, o in self.placed.items()}
         self.evaluator.update(lifted, 0.1)
 
@@ -25,6 +25,13 @@ class TaskTests(unittest.TestCase):
         for _ in range(5):
             result = self.evaluator.update(self.placed, 0.1)
         self.assertFalse(result.success)
+
+    def test_airborne_cube_requires_assigned_pinching_gripper_at_cube(self):
+        for distance, pinched in ((.03, False), (.15, True)):
+            objects = {n: replace(o, position=(o.position[0], 0, .95), tcp_distance=distance,
+                                  gripper_open=False, gripper_pinched=pinched) for n, o in self.placed.items()}
+            self.evaluator.update(objects, .05)
+            self.assertFalse(any(self.evaluator.lifted.values()))
 
     def test_success_requires_release_and_stability(self):
         self.lift()

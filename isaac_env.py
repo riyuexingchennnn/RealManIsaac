@@ -15,6 +15,8 @@ from isaacsim.core.simulation_manager import SimulationManager
 from kinematics import URDFKinematics, downward_pose
 from prepare_robot import ROOT
 from advanced_tasks import get_task_spec
+from camera_profiles import CAMERA_PROFILES, DEFAULT_CAMERA_PROFILE, WRIST_KEYS, WRIST_SIZE
+from rig_cameras import attach_rig
 from task_core import Goal, ObjectSnapshot, SortEvaluator, sample_positions
 
 
@@ -55,21 +57,17 @@ class DualRM65Env:
     goal_positions = {"left": np.array([-0.10, 0.20, 0.825]),
                       "right": np.array([0.10, 0.20, 0.825])}
 
-    def __init__(self, app, *, rgb=True, task="sort"):
+    def __init__(self, app, *, rgb=True, task="sort", camera_profile=DEFAULT_CAMERA_PROFILE):
         self.app, self.rgb_enabled = app, rgb
+        self.camera_profile = camera_profile
+        self.sort_feeds = []
+        self.camera = CAMERA_PROFILES[camera_profile]
         self.task_name = task
         self.task_spec = get_task_spec(task)
         self.task_description = self.task_spec.instruction
         self.base_positions = {side: position.copy() for side, position in type(self).base_positions.items()}
-        if self.task_spec.goal_layout in ("two_depth_cells", "handoff_depth_cells"):
-            left_goal_x = 0.05 if self.task_spec.goal_layout == "handoff_depth_cells" else -0.05
-            self.goal_positions = {"left": np.array([-0.05, 0.09, 0.825]),
-                                   "right": np.array([0.05, 0.19, 0.825])}
-            self.goal_positions["left"][0] = left_goal_x
-            self.goal_half_extents = (0.04, 0.03, 0.025)
-        else:
-            self.goal_positions = {side: position.copy() for side, position in type(self).goal_positions.items()}
-            self.goal_half_extents = (0.055, 0.06, 0.025)
+        self.goal_positions = {side: position.copy() for side, position in type(self).goal_positions.items()}
+        self.goal_half_extents = (0.055, 0.06, 0.025)
         urdf = ROOT / "assets/generated/rm65_teaching_gripper.urdf"
         if not urdf.exists():
             raise FileNotFoundError("Run prepare_robot.py first")
@@ -134,31 +132,7 @@ class DualRM65Env:
             if len(roots) != 1:
                 raise RuntimeError(f"Expected one articulation root for {side}, found {roots}")
             self.arm_paths[side] = roots[0]
-        # Shared tray, with separate cells. Tray top is z=0.81 m.
-        depth_layout = self.task_spec.goal_layout in ("two_depth_cells", "handoff_depth_cells")
-        tray_center_y = 0.15 if depth_layout else 0.20
-        make_box(self.stage, "/World/TrayFloor", (0, tray_center_y, 0.805),
-                 (0.36, 0.18, 0.01), (0.25, 0.35, 0.45))
-        if depth_layout:
-            tray_walls = (
-                ("front", (0, 0.245, 0.83), (0.38, 0.01, 0.06)),
-                ("back", (0, 0.055, 0.83), (0.38, 0.01, 0.06)),
-                ("left", (-0.185, tray_center_y, 0.83), (0.01, 0.18, 0.06)),
-                ("right", (0.185, tray_center_y, 0.83), (0.01, 0.18, 0.06)),
-                ("divider", (0, 0.125, 0.83), (0.38, 0.01, 0.06)),
-            )
-        else:
-            tray_walls = (
-                ("front", (0, 0.295, 0.83), (0.38, 0.01, 0.06)),
-                ("back", (0, 0.105, 0.83), (0.38, 0.01, 0.06)),
-                ("left", (-0.185, tray_center_y, 0.83), (0.01, 0.18, 0.06)),
-                ("right", (0.185, tray_center_y, 0.83), (0.01, 0.18, 0.06)),
-                ("divider", (0, tray_center_y, 0.83), (0.01, 0.18, 0.06)),
-            )
-        for label, pos, size in tray_walls:
-            make_box(self.stage, f"/World/Tray_{label}", pos, size, (0.3, 0.4, 0.5))
-        for side, color in (("left", (0.8, 0.1, 0.1)), ("right", (0.1, 0.2, 0.8))):
-            make_box(self.stage, f"/World/{side}_cube", (0, 0, 1.1), (0.03,)*3, color, 0.025)
+        self._build_objects()
         material = UsdShade.Material.Define(self.stage, "/World/ContactMaterial")
         physics_material = UsdPhysics.MaterialAPI.Apply(material.GetPrim())
         physics_material.CreateStaticFrictionAttr(1.0)
@@ -174,21 +148,12 @@ class DualRM65Env:
                     UsdPhysics.MeshCollisionAPI(prim).CreateApproximationAttr("convexHull")
         self.rgb = None
         self.render_product = None
-        if rgb:
-            import omni.replicator.core as rep
-            camera = UsdGeom.Camera.Define(self.stage, "/World/Camera")
-            camera.CreateFocalLengthAttr(18)
-            camera.CreateClippingRangeAttr(Gf.Vec2f(0.01, 10))
-            view = Gf.Matrix4d().SetLookAt(Gf.Vec3d(0, -0.15, 1.8),
-                                        Gf.Vec3d(0, 0.08, 0.82), Gf.Vec3d(0, 1, 0))
-            UsdGeom.Xformable(camera).AddTransformOp().Set(view.GetInverse())
-            self.render_product = rep.create.render_product(str(camera.GetPath()), (128, 128))
-            self.rgb = rep.AnnotatorRegistry.get_annotator("rgb")
-            self.rgb.attach(self.render_product)
+        if rgb or self.camera_profile == "sort_rig":
+            self._build_cameras()
         SimulationManager.setup_simulation(dt=self.dt/self.substeps, device="cpu")
         print("TASK: physics setup complete", flush=True)
         self.arms = {s: Articulation(p) for s, p in self.arm_paths.items()}
-        self.cubes = {s: RigidPrim(f"/World/{s}_cube") for s in self.sides}
+        self.cubes = {s: RigidPrim(path) for s, path in self.object_paths.items()}
         self.flanges = {s: RigidPrim(self.flange_paths[s]) for s in self.sides}
         omni.timeline.get_timeline_interface().play()
         self.app.update()
@@ -212,6 +177,40 @@ class DualRM65Env:
             self.home[s] = self.solve(s, (-0.2 if s == "left" else 0.2, 0.02, 1.02))
         self.last_action = None
         self.done = False
+
+    def _build_objects(self):
+        # Shared tray, with separate cells. Tray top is z=0.81 m.
+        make_box(self.stage, "/World/TrayFloor", (0, 0.20, 0.805),
+                 (0.36, 0.18, 0.01), (0.25, 0.35, 0.45))
+        tray_walls = (
+            ("front", (0, 0.295, 0.83), (0.38, 0.01, 0.06)),
+            ("back", (0, 0.105, 0.83), (0.38, 0.01, 0.06)),
+            ("left", (-0.185, 0.20, 0.83), (0.01, 0.18, 0.06)),
+            ("right", (0.185, 0.20, 0.83), (0.01, 0.18, 0.06)),
+            ("divider", (0, 0.20, 0.83), (0.01, 0.18, 0.06)),
+        )
+        for label, pos, size in tray_walls:
+            make_box(self.stage, f"/World/Tray_{label}", pos, size, (0.3, 0.4, 0.5))
+        for side, color in (("left", (0.8, 0.1, 0.1)), ("right", (0.1, 0.2, 0.8))):
+            make_box(self.stage, f"/World/{side}_cube", (0, 0, 1.1), (0.03,)*3, color, 0.025)
+        self.object_paths = {s: f"/World/{s}_cube" for s in self.sides}
+
+    def _build_cameras(self):
+        if self.camera_profile == "sort_rig":
+            self.sort_feeds = attach_rig(self.stage, self.flange_paths, (128, 128), WRIST_SIZE, capture=self.rgb_enabled)
+            if self.sort_feeds:
+                self.rgb, self.render_product = self.sort_feeds[0]
+            return
+        import omni.replicator.core as rep
+        camera = UsdGeom.Camera.Define(self.stage, "/World/Camera")
+        camera.CreateFocalLengthAttr(self.camera.focal_length)
+        camera.CreateClippingRangeAttr(Gf.Vec2f(0.01, 10))
+        view = Gf.Matrix4d().SetLookAt(Gf.Vec3d(*self.camera.position),
+                                    Gf.Vec3d(*self.camera.target), Gf.Vec3d(0, 1, 0))
+        UsdGeom.Xformable(camera).AddTransformOp().Set(view.GetInverse())
+        self.render_product = rep.create.render_product(str(camera.GetPath()), (self.camera.size,) * 2)
+        self.rgb = rep.AnnotatorRegistry.get_annotator("rgb")
+        self.rgb.attach(self.render_product)
 
     def solve(self, side, world_position, initial=None):
         return self.kin.inverse(downward_pose(np.asarray(world_position) - self.base_positions[side]), initial)
@@ -263,9 +262,6 @@ class DualRM65Env:
             if error > 0.01:
                 raise RuntimeError(f"URDF/USD TCP mismatch: {s}, {error:.4f} m")
         self.evaluator.reset()
-        self.handoff_received = False
-        self.sync_grasp_times = {}
-        self.sync_release_times = {}
         self.done = False
         return self.observe()
 
@@ -276,9 +272,14 @@ class DualRM65Env:
                        "task": self.task_description}
         if self.rgb_enabled:
             image = np.asarray(self.rgb.get_data())
-            if image.shape[:2] != (128, 128):
+            if image.shape[:2] != self.camera.image_shape[:2]:
                 raise RuntimeError(f"Camera not ready: {image.shape}")
             observation["observation.images.overhead"] = image[:, :, :3].astype(np.uint8).copy()
+            for key, (feed, _) in zip(WRIST_KEYS, self.sort_feeds[1:]):
+                wrist = np.asarray(feed.get_data())
+                if wrist.shape[:2] != WRIST_SIZE[::-1]:
+                    raise RuntimeError(f"Wrist camera not ready: {key}, {wrist.shape}")
+                observation["observation.images." + key] = wrist[:, :, :3].copy()
         return observation
 
     def snapshot(self):
@@ -289,12 +290,22 @@ class DualRM65Env:
             matrix = Rotation.from_quat(np.r_[quaternion[1:], quaternion[0]]).as_matrix()
             half_extents = np.abs(matrix) @ np.full(3, 0.015)
             linear, angular = cube.get_velocities()
+            fingers = self._q(s)[6:]
             result[s] = ObjectSnapshot(tuple(map(float, position)), tuple(map(float, half_extents)), tuple(map(float, array(linear)[0])),
                                        tuple(map(float, array(angular)[0])), float(np.linalg.norm(self.tcp(s)-position)),
-                                       bool(np.min(self._q(s)[6:]) > 0.025))
+                                       bool(np.min(fingers) > 0.025), bool(np.all((fingers > .003) & (fingers < .025))))
         return result
 
-    def step(self, action):
+    def replay_pose(self):
+        """Return joint and cube poses for rendering a recorded rollout."""
+        joints = np.stack([self._q(side) for side in self.sides])
+        cubes = []
+        for side in self.sides:
+            position, orientation = self.cubes[side].get_world_poses()
+            cubes.append(np.r_[array(position)[0], array(orientation)[0]])
+        return joints, np.stack(cubes)
+
+    def apply_joint_targets(self, action):
         if self.done:
             raise RuntimeError("Episode is terminal; call reset before stepping")
         action = np.asarray(action, dtype=float)
@@ -311,37 +322,19 @@ class DualRM65Env:
             self.arms[s].set_dof_position_targets(np.r_[desired, opening*0.03, opening*0.03],
                                                   dof_indices=self.indices[s])
         self.last_action = applied
+        return applied
+
+    def step(self, action):
+        self.apply_joint_targets(action)
         self._advance()
-        objects = self.snapshot()
-        success_allowed = True
-        if self.task_name == "sync_sort":
-            current_time = self.evaluator.elapsed_s + self.dt
-            for index, side in enumerate(self.sides):
-                opening = applied[index * 7 + 6]
-                if opening <= 0.2:
-                    self.sync_grasp_times.setdefault(side, current_time)
-                    self.sync_release_times.pop(side, None)
-                elif opening >= 0.8 and self.evaluator.lifted[side]:
-                    self.sync_release_times.setdefault(side, current_time)
-            success_allowed = all(
-                len(times) == 2 and max(times.values()) - min(times.values()) <= 0.5
-                for times in (self.sync_grasp_times, self.sync_release_times)
-            )
-        if self.task_name == "handoff_sort" and not self.handoff_received:
-            right_closed = np.min(self._q("right")[6:]) < 0.025
-            left_open = np.min(self._q("left")[6:]) > 0.025
-            right_tcp_distance = np.linalg.norm(self.tcp("right") - np.asarray(objects["left"].position))
-            if (self.evaluator.lifted["left"] and right_closed and left_open
-                    and right_tcp_distance < 0.05):
-                self.handoff_received = True
-        if self.task_name == "handoff_sort":
-            success_allowed = self.handoff_received
-        result = self.evaluator.update(objects, self.dt,
-                                       success_allowed=success_allowed)
+        result = self.evaluator.update(self.snapshot(), self.dt)
         self.done = result.terminated or result.truncated
         return self.observe(), float(result.success), result.terminated, result.truncated, result
 
     def close(self):
-        if self.rgb is not None:
+        if self.sort_feeds:
+            for feed, product in self.sort_feeds:
+                feed.detach(product)
+        elif self.rgb is not None:
             self.rgb.detach(self.render_product)
         omni.timeline.get_timeline_interface().stop()

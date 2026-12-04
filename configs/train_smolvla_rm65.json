@@ -1,0 +1,19 @@
+{
+  "dataset": {
+    "repo_id": "course/coop_multi",
+    "root": "datasets/coop_multi",
+    "video_backend": "pyav",
+    "eval_split": 0.1
+  },
+  "batch_size": 12,
+  "steps": 5000,
+  "num_workers": 2,
+  "seed": 42,
+  "save_freq": 5000,
+  "log_freq": 200,
+  "eval_steps": 1000,
+  "max_eval_samples": 384,
+  "env_eval_freq": 0,
+  "wandb": {"enable": false},
+  "output_dir": "outputs/train/coop_smolvla"
+}

@@ -3,6 +3,7 @@ import argparse
 import base64
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
+from pathlib import Path
 import numpy as np
 from policy_runtime import LeRobotPolicyRunner
 
@@ -22,17 +23,19 @@ def main():
                 if not 0 < length < 2_000_000:
                     raise ValueError("Invalid request size")
                 payload = json.loads(self.rfile.read(length))
-                if self.path == "/reset":
+                if self.path == "/metadata":
+                    result = {"checkpoint": str(Path(args.checkpoint).resolve()), "image_key": runner.image_key}
+                elif self.path == "/reset":
                     if payload.get("seed") is not None:
                         runner.set_episode_seed(int(payload["seed"]))
                     runner.reset()
                     result = {"ok": True}
                 elif self.path == "/act":
                     image = np.frombuffer(base64.b64decode(payload["image"], validate=True), np.uint8)
-                    image = image.reshape(128, 128, 3).copy()
+                    image = image.reshape(runner.image_shape).copy()
                     state = np.asarray(payload["state"], dtype=np.float32)
                     values = runner.action({"observation.state": state,
-                                            "observation.images.overhead": image,
+                                            runner.image_key: image,
                                             "task": payload.get("task", "")})
                     result = {"action": values.tolist()}
                 else:

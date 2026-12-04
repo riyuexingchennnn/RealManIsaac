@@ -8,8 +8,8 @@ from advanced_tasks import TASKS, get_task_spec
 
 class AdvancedTaskTests(unittest.TestCase):
     def test_three_distinct_two_arm_task_definitions_are_complete(self):
-        task_names = ("sync_sort", "central_stage", "handoff_sort")
-        self.assertTrue(set(task_names).issubset(TASKS))
+        task_names = ("air_handoff", "tray_carry", "hold_fill")
+        self.assertEqual(set(TASKS), {"sort", *task_names})
         for name in task_names:
             task = get_task_spec(name)
             self.assertTrue(task.instruction)

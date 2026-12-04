@@ -24,7 +24,8 @@ class RemotePolicy:
             return json.load(response)
 
     def action(self, observation):
-        image = observation["observation.images.overhead"]
+        key = "observation.images.rig" if "observation.images.rig" in observation else "observation.images.overhead"
+        image = observation[key]
         result = self.request("/act", {"state": observation["observation.state"].tolist(),
             "image": base64.b64encode(image.tobytes()).decode("ascii"),
             "task": observation.get("task", "")})

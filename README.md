@@ -1,16 +1,8 @@
 # RealMan RM65 双臂模仿学习
 
-本项目实现双 RM65 仿真任务的场景生成、专家示范采集、LeRobot 数据集导出、基础 Diffusion Policy 训练，以及三项双臂进阶任务。场景和动作接口按 20 Hz 控制，策略只接收俯视 RGB 图像与 14 维关节和夹爪状态。物体真值只用于专家控制和成功判定。
+基础实验使用任务专用的视觉行为克隆完成红蓝分格排序。进阶实验使用同一份 SmolVLA 0.45B 完成空中交接、共同搬运和悬持装填。两部分共用固定相机与左右 Link6 腕部相机的安装位姿。基础俯视 RGB 单独保存为 128 × 128，腕部图像各为 128 × 96，采集、推理、记录频率均为 20 Hz。进阶策略接收 384 × 384 的三视图拼图，在 5 Hz 下更新关节目标，物理判定频率为 20 Hz。两部分均使用 14 维关节和夹爪状态。仿真器的物块位姿供专家和评测器读取。
 
-当前工作区已在 Ubuntu 24.04、Python 3.12、Isaac Sim 6.2.0、PyTorch 2.11.0+cu130 和 RTX 5070 Ti 上验证。作业说明基准为 Isaac Sim 6.0.1，复现实验时应记录实际使用的版本。仿真夹爪是教学用程序模型，不代表校准过的 RealMan 夹爪。
-
-## 场景与任务
-
-`prepare_robot.py` 从仓库内的 RealMan RM65 URDF 和网格生成带双指教学夹爪的 URDF。`isaac_env.py` 通过 Isaac Sim URDF importer 生成 USD 场景，显式启用 USD 的 PhysX `physics` 变体。提交目录包含场景包 `assets/generated/rm65_course_scene.usdz`，目标电脑也可从已包含的源 URDF 和网格重新生成场景。
-
-基础任务 `sort` 要求左臂把红块放入左格，右臂把蓝块放入右格。进阶任务包括 `sync_sort`，两臂同步完成抓放；`central_stage`，两臂把各自物块放入中央托盘的前后格；`handoff_sort`，左臂把红块交给右臂，右臂再完成红块前右格与蓝块后右格的放置。每个任务的初始分布、自然语言指令、允许动作、成功与失败判据及超时定义见 `advanced_tasks.py`。
-
-每个控制步包含 6 个 1/120 秒物理子步。关节目标以 rad 表示，夹爪开度归一化到 0–1。仿真关节使用位置驱动，碰撞与摩擦设置位于 `isaac_env.py`。成功要求物块完成规定的提升、落入对应目标区域、夹爪释放、物块稳定 0.5 秒且机械臂撤离。
+实际环境为 Ubuntu 24.04、Isaac Sim 6.2.0、Python 3.12、LeRobot v0.6.0、PyTorch 2.11.0+cu130 和 RTX 5070 Ti。源码入口为 `run_task.py`（基础排序，会按任务名分派）与 `run_cooperation.py`（三项进阶）。
 
 ## 环境准备
 
@@ -31,94 +23,70 @@ export ISAAC_SIM=/home/cmc/develop/isaac-sim-standalone-6.2.0-linux-x86_64
 .venv_train/bin/python check_learning_env.py
 ```
 
-便携场景可用 Isaac Sim 打开 `assets/generated/rm65_course_scene.usdz`。从源码生成同一场景包可运行：
+便携场景可用 Isaac Sim 打开 `assets/generated/sort_rig.usdz`。从源码生成同一场景包可运行：
 
 ```bash
 "$ISAAC_SIM/python.sh" prepare_robot.py
-"$ISAAC_SIM/python.sh" -u run_task.py --headless --mode hold --no-rgb --max-steps 2 \
-  --export-scene assets/generated/rm65_course_scene.usdz --output outputs/scene_smoke
+"$ISAAC_SIM/python.sh" -u run_task.py --headless --mode hold --max-steps 2 \
+  --export-scene assets/generated/sort_rig.usdz --output outputs/scene_smoke
 ```
 
 外部 RM65 描述包来源和固定版本见 `assets/ros2_rm_robot.source.json`。LeRobot v0.6.0 源码位于 `third_party/lerobot/src`，来源记录见 `third_party/lerobot.source.json`。项目运行时从该源码导入，不需要安装 Hub 客户端。
 
-## 基础数据与训练
+## 基础排序复现
 
-先用少量种子验证专家，再用不与评测集重叠的种子采集。成功回合会保存压缩 NPZ。失败回合仍保留在 `results.json`，不写入示范文件。
+左右机械臂各自夹持并将相应色块底面抬高至少 5 cm，红入左格、蓝入右格。两块完全入格，双爪张开并撤离，连续稳定 0.5 s 才计成功。30 s 超时。完整操作的动作为限速后的六个关节目标和归一化夹爪开度，先左后右。
 
-```bash
-"$ISAAC_SIM/python.sh" -u run_task.py --headless --mode expert --episodes 5 --seed 100 --output outputs/expert_check
-"$ISAAC_SIM/python.sh" -u run_task.py --headless --mode expert --record --episodes 105 --seed 1000 --output outputs/demos_base
-.venv_train/bin/python tools/merge_episodes.py --output datasets/raw_base_sort outputs/demos_base
-.venv_train/bin/python tools/summarize_collection.py datasets/raw_base_sort
-.venv_train/bin/python export_lerobot.py --input datasets/raw_base_sort --root datasets/course_sort --repo-id course/course_sort
-```
-
-合并工具拒绝覆盖目标目录、拒绝重复种子，并在映射表中保留源批次、原回合编号和成功状态。导出脚本检查图像、状态、动作的形状、帧率、有限值和非空回合，并将源文件路径写成项目相对路径。
-
-基础策略使用 LeRobot Diffusion Policy。默认配置位于 `configs/train_dp.json`，包括 2 帧观察、16 步动作窗口、每次执行 8 步和 DDIM 20 步推理。
+下列采集、导出和训练命令用于新工程。恢复提交包后可直接使用随附检查点，把评测输出指定到新目录。每项正式评测均使用 20000–20049，开发和训练种子独立。
 
 ```bash
-.venv_train/bin/python train.py --config_path=configs/train_dp.json \
-  --dataset.root=datasets/course_sort \
-  --dataset.repo_id=course/course_sort \
-  --steps=2000 --output_dir=outputs/train/course_dp
+"$ISAAC_SIM/python.sh" -u run_task.py --headless --mode expert --record --episodes 5 --seed 100 --output outputs/sort_rig_check
+"$ISAAC_SIM/python.sh" -u run_task.py --headless --mode expert --record --no-snapshots --episodes 100 --seed 1000 --output outputs/sort_rig_demos
+.venv_train/bin/python tools/summarize_collection.py outputs/sort_rig_demos
+.venv_train/bin/python export_lerobot.py --streaming-encoding --input outputs/sort_rig_demos --root datasets/sort_rig --repo-id course/sort_rig
+mkdir -p outputs/train/sort_rig_bc results/sort_rig
+.venv_train/bin/python tools/check_sort_dataset.py datasets/sort_rig results/sort_rig/export_audit.json
+for view in head rig; do
+  .venv_train/bin/python visual_bc_policy.py outputs/sort_rig_demos "outputs/train/sort_rig_bc/$view.npz" --views "$view"
+  REALMAN_VISUAL_BC_CHECKPOINT="outputs/train/sort_rig_bc/$view.npz" "$ISAAC_SIM/python.sh" -u run_task.py --headless --mode policy --camera-profile sort_rig --policy-plugin visual_bc_policy:create --no-task-text --no-snapshots --record-reference --episodes 50 --seed 20000 --output "results/sort_rig/$view"
+done
+REALMAN_VISUAL_BC_CHECKPOINT="outputs/train/sort_rig_bc/rig.npz" "$ISAAC_SIM/python.sh" -u run_task.py --headless --mode policy --camera-profile sort_rig --policy-plugin visual_bc_policy:create --no-task-text --no-snapshots --distribution outer --record-reference --episodes 5 --seed 22500 --output results/sort_rig/outer
+REALMAN_VISUAL_BC_CHECKPOINT="outputs/train/sort_rig_bc/rig.npz" "$ISAAC_SIM/python.sh" -u run_task.py --headless --mode policy --camera-profile sort_rig --policy-plugin visual_bc_policy:create --no-task-text --no-snapshots --blackout-policy-rgb --record-reference --episodes 5 --seed 22600 --output results/sort_rig/blackout
+.venv_train/bin/python tools/summarize_sort_rig.py results/sort_rig
+.venv_train/bin/python tools/sort_rollout_video.py results/sort_rig/rig outputs/sort_videos
 ```
 
-## 进阶数据与策略
+两份基础检查点保存了训练得到的视觉特征中心、阶段时长和目标回归权重。训练时按回合留出最后 10%，曲线显示不同训练示范数下的训练和留出动作误差。单视图使用俯视图，三视图还使用各臂自身腕相机里的方块像素。两者均根据实测关节状态控制夹爪切换。
 
-每项任务采集至少 50 条成功示范，批次种子与评测种子分开。同步任务和中央托盘任务各有 50 条成功示范。交接任务第一批 50 次尝试得到 41 条成功示范，第二批继续 20 次尝试后累计 61 条成功示范，失败记录保留在各批 `results.json`。
+## 进阶三项协作
+
+任务标识为 `air_handoff`、`tray_carry`、`hold_fill`。相机安装在 `rig_cameras.py`，刚体场景、专家和有序成功判据在 `cooperative_env.py`、`cooperative_expert.py` 和 `cooperative_tasks.py`。每项采用前 50 条成功轨迹，其中前 45 条用于微调、后 5 条留出。统一模型在每项 20 个正式起点上分别接收完整和空指令，另在每项 5 个独立外缘起点上复测。逐任务对照复用基础排序的视觉行为克隆，分别在各任务的同一批 45 条轨迹上拟合独立权重。两种方法在同分布与外缘条件下逐种子配对。
 
 ```bash
-"$ISAAC_SIM/python.sh" -u run_task.py --headless --mode expert --task sync_sort --record --episodes 50 --seed 6000 --output outputs/adv_sync
-"$ISAAC_SIM/python.sh" -u run_task.py --headless --mode expert --task central_stage --record --episodes 50 --seed 6100 --output outputs/adv_central
-"$ISAAC_SIM/python.sh" -u run_task.py --headless --mode expert --task handoff_sort --record --episodes 50 --seed 6200 --output outputs/adv_handoff_seed6200
-"$ISAAC_SIM/python.sh" -u run_task.py --headless --mode expert --task handoff_sort --record --episodes 20 --seed 6300 --output outputs/adv_handoff_seed6300
-.venv_train/bin/python tools/merge_episodes.py --output datasets/raw_advanced/sync_sort outputs/adv_sync
-.venv_train/bin/python tools/merge_episodes.py --output datasets/raw_advanced/central_stage outputs/adv_central
-.venv_train/bin/python tools/merge_episodes.py --output datasets/raw_advanced/handoff_sort outputs/adv_handoff_seed6200 outputs/adv_handoff_seed6300
-.venv_train/bin/python export_lerobot.py --input datasets/raw_advanced --root datasets/course_multitask --repo-id course/course_multitask
+for entry in 'air_handoff 40000 50' 'tray_carry 41000 50' 'hold_fill 42000 50' 'hold_fill 42100 16'; do
+  read -r task seed count <<< "$entry"
+  batch="$task"
+  if [ "$seed" = 42100 ]; then batch=hold_fill_extra; fi
+  "$ISAAC_SIM/python.sh" -u run_cooperation.py --task "$task" --record --video --episodes "$count" --seed "$seed" --output "outputs/coop_demos/$batch"
+done
+.venv_train/bin/python -m pip install 'transformers==5.10.4' 'num2words==0.5.14'
+.venv_train/bin/python - <<'PYTHON'
+from huggingface_hub import snapshot_download
+snapshot_download("lerobot/smolvla_base", revision="5e8d12a6e2975b0e5e5fce7c8caf47c371d257b6")
+snapshot_download("HuggingFaceTB/SmolVLM2-500M-Video-Instruct", revision="4cde9d208e19519c36917aa170fffc7e381aa0ad",
+                  allow_patterns=["*.json", "*.jinja", "*.txt", "*.model"])
+PYTHON
+.venv_train/bin/python tools/train_cooperation.py
+.venv_train/bin/python tools/train_coop_visual_bc.py
+for task in air_handoff tray_carry hold_fill; do
+  .venv_train/bin/python tools/evaluate_cooperation.py "$task" --isaac "$ISAAC_SIM/python.sh"
+  .venv_train/bin/python tools/evaluate_cooperation.py "$task" --method visual_bc --isaac "$ISAAC_SIM/python.sh"
+done
+.venv_train/bin/python tools/summarize_cooperation.py
 ```
 
-`train_multitask.py` 提供轻量级语言条件视觉动作策略 LCVA。图像卷积编码、状态编码和任务词嵌入共同预测 14 维动作。模型从头训练，没有加载预训练 VLA 权重。训练按任务均衡抽样，另外为三个进阶任务各训练一份 2,000 步 Diffusion Policy 对照检查点。
+评测脚本默认写入新目录；复测时可加 `--output results/recheck`，完成所有组后以该路径调用汇总脚本。单独重新拟合时，可给 `tools/train_coop_visual_bc.py` 传入新的 `--output` 路径，再按任务用 `--checkpoint` 指定该目录下的权重。
 
-```bash
-.venv_train/bin/python train_multitask.py --input datasets/raw_advanced \
-  --output outputs/train/lcva_generalist --task all --steps 5000 --seed 42
-.venv_train/bin/python train.py --config_path=configs/train_dp.json \
-  --dataset.root=datasets/course_sync_sort --dataset.repo_id=course/sync_sort \
-  --steps=2000 --output_dir=outputs/train/dp_sync_sort
-```
+每回合重置模型状态，SmolVLA 按回合种子生成策略噪声。两个指令条件复用同一检查点、同一起点和物理判据。外缘种子改变工作件初始位置。正式带指令组为 17/20、18/20、17/20，空指令组均为 0/20，SmolVLA 外缘组为 4/5、1/5、3/5。逐任务视觉行为克隆同分布为 16/20、20/20、17/20（宏平均 88.3%），外缘为 5/5、4/5、3/5（80.0%）。
 
-三个进阶 Diffusion Policy 检查点分别对应 `datasets/course_sync_sort`、`datasets/course_central_stage` 和 `datasets/course_handoff_sort`。训练控制台日志与损失保存在 `outputs/experiment_logs/train_dp_<task>.log`。
-
-## 评测
-
-基础评测种子固定为 20000–20049，每个种子只运行一次。`serve_dp.py` 在训练环境加载检查点，仿真通过 `policy_client.py` 发送相机图像、关节状态和任务指令。
-
-```bash
-.venv_train/bin/python serve_dp.py --checkpoint outputs/train/course_dp/checkpoints/002000/pretrained_model
-"$ISAAC_SIM/python.sh" -u run_task.py --headless --mode policy \
-  --policy-plugin policy_client:create --episodes 50 --seed 20000 \
-  --record-trajectories --no-snapshots \
-  --output results/eval_course_dp
-```
-
-多任务模型使用同一检查点分别评测三个任务。设置 `REALMAN_DISABLE_TASK_TEXT=1` 可进行去任务指令消融。
-
-```bash
-REALMAN_GENERALIST_CHECKPOINT=outputs/train/lcva_generalist/model.pt \
-  "$ISAAC_SIM/python.sh" -u run_task.py --headless --mode policy \
-  --policy-plugin generalist_policy:create --task sync_sort --episodes 20 --seed 30000 \
-  --record-trajectories --no-snapshots \
-  --output results/lcva_full_sync_sort
-```
-
-三个进阶任务的同分布评测分别固定使用种子 30000、30100 和 30200。任务专用 DP、多任务 LCVA 和去指令消融复用各任务的同一组 20 个种子。分布外评测使用 `--distribution outer`，将方块放在训练区域外缘，并采用新种子。策略不使用专家纠偏。`results.json` 保存逐回合结果、错误、终态物体状态、关节位置和轨迹文件名。`--record-trajectories` 保存逐帧 RGB、状态及执行动作，失败轨迹不会进入示范数据集。
-
-[提交目录中的视频](doc/2120260479_RM65大作业/视频演示)包含基础排序、同步排序、中央托盘和物块交接四条专家成功演示，以及基础 Diffusion Policy 首个失败回合。五条视频均以 Isaac Sim 原生 1920 x 1080 分辨率、H.264 和 20 fps 渲染，保留真实运行速度并标注任务、控制器和结果。`tools/render_demo.py` 分开执行物理控制和高分辨率渲染，并在生成视频前复核完整回合结果。训练日志、检查点、逐回合结果和错误轨迹均留在 `outputs/` 与 `results/`。自动化测试使用 `.venv_train/bin/python -m pytest -q tests`。
-
-## 提交材料
-
-`doc/实践大作业说明.pdf` 是原始作业要求。[提交目录](doc/2120260479_RM65大作业)按清单的八项材料归档。[复现说明](doc/2120260479_RM65大作业/源码/README.md)提供启动和评测命令。在提交目录运行 `sha256sum -c 实验结果/文件清单.sha256` 可核对文件。
-
-LaTeX 入口为 [report.tex](doc/reports/report_resources/report.tex)。进入 `doc/reports/report_resources` 后运行 `tectonic report.tex`，或执行两次 `xelatex report.tex`，即可编译报告。
+[提交材料](doc/2120260479_RM65大作业) · [LaTeX 报告与编译说明](doc/reports/README.md)

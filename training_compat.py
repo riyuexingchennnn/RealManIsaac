@@ -32,3 +32,15 @@ def apply_training_compatibility():
     if os.name == "nt":
         import lerobot.common.train_utils as train_utils
         train_utils.update_last_checkpoint = update_last_checkpoint_windows
+    balance_tasks = os.environ.get("REALMAN_BALANCE_TASKS") == "1"
+    sample_transitions = os.environ.get("REALMAN_SAMPLE_GRIPPER_TRANSITIONS") == "1"
+    if balance_tasks and sample_transitions:
+        raise ValueError("Choose either task-balanced or gripper transition sampling")
+    if balance_tasks:
+        from task_balanced_training import enable_task_balanced_sampling
+
+        enable_task_balanced_sampling()
+    if sample_transitions:
+        from gripper_transition_training import enable_gripper_transition_sampling
+
+        enable_gripper_transition_sampling()

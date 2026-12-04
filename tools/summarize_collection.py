@@ -7,6 +7,8 @@ import sys
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from camera_profiles import CAMERA_PROFILES
 
 
 def summarize(directory):
@@ -14,6 +16,8 @@ def summarize(directory):
     if not results_path.is_file():
         raise FileNotFoundError(results_path)
     results = json.loads(results_path.read_text(encoding="utf-8"))
+    camera_profile = results.get("camera_profile", "course")
+    image_shape = CAMERA_PROFILES[camera_profile].image_shape
     episodes = results.get("episodes", [])
     seeds = [int(item["seed"]) for item in episodes]
     if len(seeds) != len(set(seeds)):
@@ -24,6 +28,8 @@ def summarize(directory):
     if len(files_by_index) != len(successful):
         raise ValueError(f"Expected one NPZ per successful episode, found {len(files_by_index)} for {len(successful)} successes")
 
+    base = directory.resolve()
+    source_batch = str(base.relative_to(ROOT)) if base.is_relative_to(ROOT) else base.name
     rows = []
     total_frames = 0
     total_bytes = 0
@@ -34,15 +40,15 @@ def summarize(directory):
         if not result.get("success"):
             rows.append({"episode": index, "seed": int(result["seed"]),
                          "success": False, "npz": "", "frames": 0, "reason": _reason(result),
-                         "source_batch": result.get("source_batch", ""),
-                         "source_episode": result.get("source_episode", "")})
+                         "source_batch": result.get("source_batch", source_batch),
+                         "source_episode": result.get("source_episode", index)})
             continue
         if path is None:
             raise ValueError(f"Successful episode {index} has no NPZ")
         with np.load(path, allow_pickle=False) as data:
             image, state, action = data["image"], data["state"], data["action"]
             if (int(data["fps"]) != 20 or image.dtype != np.uint8
-                    or image.shape != (len(state), 128, 128, 3)
+                    or image.shape != (len(state), *image_shape)
                     or state.shape != action.shape or state.ndim != 2
                     or state.shape[1] != 14 or len(state) == 0
                     or not np.isfinite(state).all() or not np.isfinite(action).all()):
@@ -59,8 +65,8 @@ def summarize(directory):
                                 "last_state": state[-1].tolist(), "last_action": action[-1].tolist()})
         rows.append({"episode": index, "seed": int(result["seed"]), "success": True,
                      "npz": path.name, "frames": frames, "reason": "success",
-                     "source_batch": result.get("source_batch", ""),
-                     "source_episode": result.get("source_episode", "")})
+                     "source_batch": result.get("source_batch", source_batch),
+                     "source_episode": result.get("source_episode", index)})
 
     reasons = {}
     for result in episodes:
@@ -68,6 +74,7 @@ def summarize(directory):
         reasons[reason] = reasons.get(reason, 0) + 1
     summary = {
         "mode": results.get("mode"), "task": results.get("task", "sort"),
+        "camera_profile": camera_profile,
         "attempts": len(episodes), "successes": len(successful),
         "valid_demonstrations": len(files_by_index), "total_frames": total_frames,
         "seed_range": [min(seeds), max(seeds)] if seeds else None,
